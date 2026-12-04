@@ -1,7 +1,7 @@
-# UREVO URTM024 walking pad with incline.
+# UREVO SpaceWalk 3S walking pad with incline. Its Bluetooth name is URTM024.
 # Tested on real hardware (firmware V90.08.15) by the project author.
 
-name = "UREVO URTM024"
+name = "UREVO SpaceWalk 3S (URTM024)"
 notes = "Speed, incline and their ranges follow FTMS. The step counter is a vendor extra."
 
 [match]

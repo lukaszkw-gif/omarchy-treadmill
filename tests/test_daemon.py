@@ -25,7 +25,8 @@ URTM024_REPORTS = {
 class FakeTreadmill:
     """What the daemon sees through bleak: characteristics, notifications, writes."""
 
-    def __init__(self, name="URTM024", control=True, status=True, readable=None, refuse_first=0):
+    def __init__(self, name="URTM024", control=True, status=True, readable=None, refuse_first=0,
+                 aborted_attempts=0, disconnect_fails=False):
         self.name, self.address = name, "00:11:22:33:44:55"
         self.readable = URTM024_REPORTS if readable is None else readable
         self.present = {ftms.TREADMILL_DATA, *self.readable}
@@ -37,6 +38,8 @@ class FakeTreadmill:
         self.callbacks = {}
         self.refuse = refuse_first              # answer "control not permitted" this many times
         self.on_disconnect = None
+        self.aborted_attempts = aborted_attempts
+        self.disconnect_fails = disconnect_fails
 
     def notify(self, uuid, payload: bytes):
         self.callbacks[uuid](None, bytearray(payload))
@@ -51,11 +54,13 @@ class FakeClient:
         device.on_disconnect = disconnected_callback
         self.services = self
 
-    async def __aenter__(self):
-        return self
+    async def connect(self):
+        for _ in range(self.device.aborted_attempts):     # BlueZ aborted attempts, reported as disconnects
+            self.device.on_disconnect(self)
 
-    async def __aexit__(self, *exc):
-        return False
+    async def disconnect(self):
+        if self.device.disconnect_fails:
+            raise EOFError                                # what dbus-fast raises when the link is already gone
 
     def get_characteristic(self, uuid):
         return object() if uuid in self.device.present else None
@@ -95,10 +100,13 @@ class DaemonTest(unittest.IsolatedAsyncioTestCase):
         self._time, daemon.time = daemon.time, self.clock
         self._poll, daemon.COMMAND_POLL_S = daemon.COMMAND_POLL_S, 0.01
         self._log, daemon.log = daemon.log, lambda *parts: None
+        self._pace = (daemon.START_SETTLE_S, daemon.APPLY_RETRY_S)
+        daemon.START_SETTLE_S, daemon.APPLY_RETRY_S = 0.05, 0.15      # same sequence, test speed
         self.cfg = config.Config(data_dir=self.tmp / "data")
 
     def tearDown(self):
         daemon.time, daemon.COMMAND_POLL_S, daemon.log = self._time, self._poll, self._log
+        daemon.START_SETTLE_S, daemon.APPLY_RETRY_S = self._pace
         if self._bleak is None:
             sys.modules.pop("bleak", None)
         else:
@@ -256,30 +264,75 @@ class DaemonTest(unittest.IsolatedAsyncioTestCase):
         treadmill.notify(ftms.TREADMILL_DATA, ftms.encode_treadmill_data(
             speed=speed, distance_m=elapsed, incline=incline, elapsed_s=elapsed))
 
+    async def cruising(self, treadmill, speed, incline=0.0):
+        """Long enough at one speed for it to count as the walker's setting."""
+        for second in range(5):
+            await self.moving(treadmill, speed, incline, elapsed=10 + second)
+
+    async def until(self, condition, what, timeout=2.0):
+        for _ in range(int(timeout / 0.01)):
+            if condition():
+                return
+            await asyncio.sleep(0.01)
+        self.fail(f"never happened: {what}")
+
     async def test_start_restores_last_speed_and_incline_when_enabled(self):
         self.cfg.restore_after_start = True
         treadmill = FakeTreadmill()
         await self.connect(treadmill)
         self.daemon.last_settings = {"speed": 3.5, "incline": 6.0}
-        self.assertEqual(self.status()["resume"], None)          # status not rewritten yet
         await self.command("start")
         await self.moving(treadmill, 1.0, elapsed=1)             # belt starts at its minimum
-        await asyncio.sleep(0.6)
-        self.assertEqual(treadmill.writes, ["00", "07", "025e01", "033c00"])
-        await self.moving(treadmill, 3.5, 6.0, elapsed=2)        # the machine took the speed
-        await asyncio.sleep(2.8)
-        self.assertEqual(treadmill.writes, ["00", "07", "025e01", "033c00"], "no repeat once the speed arrived")
+        await self.until(lambda: "025e01" in treadmill.writes, "speed sent")
+        self.assertNotIn("033c00", treadmill.writes, "speed goes first")
+        await self.moving(treadmill, 3.5, 0.0, elapsed=2)        # the machine took the speed
+        await self.until(lambda: "033c00" in treadmill.writes, "incline sent")
+        await self.moving(treadmill, 3.5, 2.0, elapsed=3)        # incline motor on its way
+        await asyncio.sleep(0.2)
+        await self.moving(treadmill, 3.5, 6.0, elapsed=4)
+        await asyncio.sleep(0.4)
+        self.assertEqual(treadmill.writes, ["00", "07", "025e01", "033c00"], "nothing repeated once it moved")
         await self.disconnect(treadmill)
 
-    async def test_start_repeats_the_speed_if_the_machine_ignored_it(self):
+    async def test_start_keeps_sending_until_the_machine_shows_the_speed(self):
+        # The UREVO SpaceWalk 3S drops commands sent while the belt spins up.
         self.cfg.restore_after_start = True
         treadmill = FakeTreadmill()
         await self.connect(treadmill)
         self.daemon.last_settings = {"speed": 3.5, "incline": 0.0}
         await self.command("start")
         await self.moving(treadmill, 1.0, elapsed=1)
-        await asyncio.sleep(3.3)                                 # still crawling at 1 km/h
-        self.assertEqual(treadmill.writes, ["00", "07", "025e01", "025e01"])
+        await asyncio.sleep(0.6)                                 # still crawling at 1 km/h
+        repeats = treadmill.writes.count("025e01")
+        self.assertGreaterEqual(repeats, 3)
+        await self.moving(treadmill, 3.5, elapsed=5)             # finally accepted
+        await asyncio.sleep(0.4)
+        self.assertLessEqual(treadmill.writes.count("025e01"), repeats + 1, "stops once the reading matches")
+        await self.disconnect(treadmill)
+
+    async def test_start_gives_up_after_a_bounded_number_of_tries(self):
+        self.cfg.restore_after_start = True
+        treadmill = FakeTreadmill()
+        await self.connect(treadmill)
+        self.daemon.last_settings = {"speed": 3.5, "incline": 0.0}
+        await self.command("start")
+        await self.moving(treadmill, 1.0, elapsed=1)
+        await asyncio.sleep(2.0)
+        self.assertEqual(treadmill.writes.count("025e01"), daemon.APPLY_ATTEMPTS)
+        await self.disconnect(treadmill)
+
+    async def test_restore_stops_when_the_belt_stops(self):
+        self.cfg.restore_after_start = True
+        treadmill = FakeTreadmill()
+        await self.connect(treadmill)
+        self.daemon.last_settings = {"speed": 3.5, "incline": 0.0}
+        await self.command("start")
+        await self.moving(treadmill, 1.0, elapsed=1)
+        await asyncio.sleep(0.25)
+        await self.moving(treadmill, 0.0, elapsed=1)             # stepped off, belt stopped
+        sent = len(treadmill.writes)
+        await asyncio.sleep(0.5)
+        self.assertEqual(len(treadmill.writes), sent)
         await self.disconnect(treadmill)
 
     async def test_start_does_not_override_a_speed_the_user_just_chose(self):
@@ -338,18 +391,107 @@ class DaemonTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(memory["last_settings"]["speed"], 6.0)      # survives a daemon restart
         await self.disconnect(treadmill)
 
-    async def test_without_restore_a_standing_belt_ignores_steps(self):
-        treadmill = FakeTreadmill()
+    async def test_values_chosen_while_standing_apply_once_even_without_restore(self):
+        treadmill = FakeTreadmill()                              # restore_after_start is off
         await self.connect(treadmill)
-        await self.command("speed +")
-        self.assertEqual(treadmill.writes, ["00"])
+        self.assertIsNone(self.status()["resume"])
+        await self.command("speed 2.5")
+        await self.command("incline 3")
+        self.assertEqual(treadmill.writes, ["00"], "a standing belt is sent neither speed nor incline")
+        self.assertEqual(self.status()["resume"], {"speed": 2.5, "incline": 3.0})
+        await self.command("start")
+        await self.moving(treadmill, 1.0, elapsed=1)
+        await self.until(lambda: ftms.cmd_set_speed(2.5).hex() in treadmill.writes, "preset speed sent")
+        await self.moving(treadmill, 2.5, 0.0, elapsed=2)
+        await self.until(lambda: ftms.cmd_set_incline(3).hex() in treadmill.writes, "preset incline sent")
+        await self.moving(treadmill, 2.5, 3.0, elapsed=3)
+        await asyncio.sleep(0.3)
+        # the choice was for that start only: with restore off, nothing is remembered after it
         self.assertIsNone(self.status()["resume"])
         await self.disconnect(treadmill)
+
+    async def test_stepping_back_on_a_paused_belt_restores_speed_and_incline(self):
+        self.cfg.restore_after_start = True
+        treadmill = FakeTreadmill()
+        await self.connect(treadmill)
+        await self.cruising(treadmill, 3.0, 6.0)
+        treadmill.notify(ftms.MACHINE_STATUS, bytes.fromhex("0202"))     # machine paused: nobody on the belt
+        await self.moving(treadmill, 1.5, 6.0)                   # running down
+        await self.moving(treadmill, 0.0, 0.0)
+        self.assertEqual(self.daemon.last_settings, {"speed": 3.0, "incline": 6.0})
+        sent = len(treadmill.writes)
+        treadmill.notify(ftms.MACHINE_STATUS, bytes.fromhex("04"))       # walker stepped back on
+        await self.moving(treadmill, 1.0, 0.0)
+        await self.until(lambda: ftms.cmd_set_speed(3.0).hex() in treadmill.writes[sent:], "speed restored")
+        self.assertEqual(self.status()["phase"]["name"], "setting")
+        await self.moving(treadmill, 3.0, 0.0)
+        await self.until(lambda: ftms.cmd_set_incline(6).hex() in treadmill.writes[sent:], "incline restored")
+        await self.moving(treadmill, 3.0, 6.0)
+        await asyncio.sleep(0.3)
+        self.assertIsNone(self.status()["phase"])
+        self.assertNotIn("07", treadmill.writes, "a resume never sends a start of its own")
+        await self.disconnect(treadmill)
+
+    async def test_resume_is_noticed_without_a_started_event(self):
+        self.cfg.restore_after_start = True
+        treadmill = FakeTreadmill()
+        await self.connect(treadmill)
+        await self.cruising(treadmill, 4.0)
+        treadmill.notify(ftms.MACHINE_STATUS, bytes.fromhex("0202"))
+        await self.moving(treadmill, 0.0)
+        await self.moving(treadmill, 1.0)                        # belt moves again, no status event
+        await self.until(lambda: ftms.cmd_set_speed(4.0).hex() in treadmill.writes, "speed restored")
+        await self.moving(treadmill, 4.0)
+        await self.disconnect(treadmill)
+
+    async def test_a_stop_is_not_a_pause(self):
+        self.cfg.restore_after_start = True
+        treadmill = FakeTreadmill()
+        await self.connect(treadmill)
+        await self.cruising(treadmill, 4.0)
+        treadmill.notify(ftms.MACHINE_STATUS, bytes.fromhex("0201"))     # stopped, not paused
+        await self.moving(treadmill, 0.0)
+        sent = len(treadmill.writes)
+        treadmill.notify(ftms.MACHINE_STATUS, bytes.fromhex("04"))       # started on the machine itself
+        await self.moving(treadmill, 1.0)
+        await asyncio.sleep(0.5)
+        self.assertEqual(len(treadmill.writes), sent, "only our own start, or a resume, pushes a speed")
+        await self.disconnect(treadmill)
+
+    async def test_start_shows_its_progress(self):
+        self.cfg.restore_after_start = True
+        treadmill = FakeTreadmill()
+        await self.connect(treadmill)
+        self.daemon.last_settings = {"speed": 3.5, "incline": 0.0}
+        await self.command("start")
+        self.assertEqual(self.status()["phase"]["name"], "starting")
+        await self.moving(treadmill, 1.0, elapsed=1)
+        await self.until(lambda: (self.status().get("phase") or {}).get("name") == "setting", "setting phase")
+        self.assertEqual(self.status()["phase"]["speed"], 3.5)
+        await self.moving(treadmill, 3.5, elapsed=2)
+        await self.until(lambda: self.status().get("phase") is None, "phase cleared")
+        await self.disconnect(treadmill)
+
+    async def test_aborted_connection_attempts_do_not_end_the_session(self):
+        treadmill = FakeTreadmill(aborted_attempts=3)
+        await self.connect(treadmill)
+        await asyncio.sleep(0.2)
+        self.assertFalse(self.task.done(), "disconnects reported before the link is up must be ignored")
+        await self.disconnect(treadmill)
+
+    async def test_failing_disconnect_is_not_an_error(self):
+        treadmill = FakeTreadmill(disconnect_fails=True)
+        await self.connect(treadmill)
+        for second in range(1, 61):
+            self.clock.now += 1
+            treadmill.notify(ftms.TREADMILL_DATA, ftms.encode_treadmill_data(speed=3.6, distance_m=second, elapsed_s=second))
+        await self.disconnect(treadmill)                         # must not raise
+        self.assertEqual(self.sessions()[0]["distance_m"], "60")
 
     async def test_slowing_down_does_not_overwrite_the_remembered_speed(self):
         treadmill = FakeTreadmill()
         await self.connect(treadmill)
-        await self.moving(treadmill, 4.0, elapsed=10)
+        await self.cruising(treadmill, 4.0)
         await self.command("stop")
         await self.moving(treadmill, 2.5, elapsed=11)            # belt running down
         await self.moving(treadmill, 1.0, elapsed=12)
@@ -360,6 +502,40 @@ class DaemonTest(unittest.IsolatedAsyncioTestCase):
     def test_target_events_from_the_machine_carry_their_value(self):
         self.assertEqual(ftms.parse_machine_status(bytes.fromhex("055e01"))["value"], 3.5)
         self.assertEqual(ftms.parse_machine_status(bytes.fromhex("063c00"))["value"], 6.0)
+
+class DiscoveryTest(unittest.IsolatedAsyncioTestCase):
+    async def test_finds_ftms_in_service_uuids_service_data_or_by_profile_name(self):
+        def advert(name, uuids=(), data=None, rssi=-60):
+            return types.SimpleNamespace(local_name=name, service_uuids=list(uuids), service_data=data or {}, rssi=rssi)
+
+        def device(address, name=None):
+            return types.SimpleNamespace(address=address, name=name)
+
+        seen = {
+            "A": (device("AA:00:00:00:00:01"), advert("ListsService", uuids=[ftms.SERVICE], rssi=-50)),
+            "B": (device("AA:00:00:00:00:02"), advert("ServiceDataOnly", data={ftms.SERVICE: b"\x01\x01\x00"}, rssi=-55)),
+            "C": (device("AA:00:00:00:00:03"), advert("URTM024", rssi=-70)),
+            "D": (device("AA:00:00:00:00:04"), advert("Headphones", uuids=["0000110b-0000-1000-8000-00805f9b34fb"])),
+        }
+
+        class Scanner:
+            @staticmethod
+            async def discover(timeout=10, return_adv=True):
+                return seen
+
+        previous = sys.modules.get("bleak")
+        sys.modules["bleak"] = types.SimpleNamespace(BleakScanner=Scanner)
+        try:
+            found = await daemon.discover(1)
+        finally:
+            if previous is None:
+                sys.modules.pop("bleak", None)
+            else:
+                sys.modules["bleak"] = previous
+        self.assertEqual([item["name"] for item in found], ["ListsService", "ServiceDataOnly", "URTM024"])
+        self.assertEqual([item["ftms"] for item in found], [True, True, False])
+        self.assertEqual(found[2]["profile"], "urevo-urtm024")
+
 
 if __name__ == "__main__":
     unittest.main()

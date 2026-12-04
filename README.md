@@ -37,11 +37,20 @@ This software starts and stops a moving belt and changes its speed remotely.
 
 | Treadmill | Speed, distance, time | Incline | Steps | Remote control | Status |
 |---|---|---|---|---|---|
-| UREVO URTM024 | yes | yes | yes | yes | Tested on real hardware |
+| UREVO SpaceWalk 3S (Bluetooth name URTM024) | yes | yes | yes | yes | Tested on real hardware |
 | Any other FTMS treadmill | yes | if the machine has it | needs a profile | if the machine allows it | Should work, untested |
 
-Treadmills with a proprietary protocol and no FTMS are out of scope. For
-those, look at [qdomyos-zwift](https://github.com/cagnulein/qdomyos-zwift).
+Treadmills with a proprietary protocol and no FTMS are out of scope. For a
+KingSmith WalkingPad on Omarchy, use
+[msegoviadev/omarchy-walkingpad](https://github.com/msegoviadev/omarchy-walkingpad)
+or
+[shllg/omarchy-walkingpad-control](https://github.com/shllg/omarchy-walkingpad-control).
+For everything else, look at
+[qdomyos-zwift](https://github.com/cagnulein/qdomyos-zwift).
+
+Own a SpaceWalk 3S and want heart rate from a chest strap, Apple Health sync
+or a KDE Plasma widget? [ncr/omarchy-spacewalk](https://github.com/ncr/omarchy-spacewalk)
+is built for exactly that treadmill.
 
 If your treadmill works, or almost works, please say so. See
 [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -115,6 +124,23 @@ run `treadctl setup` once and pick yours.
 Requested values are snapped to what the treadmill supports. Ask for
 9 km/h on a 6 km/h walking pad and it gets 6.
 
+### How it deals with a real treadmill
+
+Treadmills are slow and a little stubborn. treadctl works around that rather
+than pretending otherwise:
+
+- **A start takes seconds.** The machine counts down before the belt moves.
+  The panel shows `STARTING · 4 S` meanwhile, so the button does not look dead.
+- **Speed sent too early is lost.** Some treadmills silently drop a speed or
+  incline sent while the belt spins up. treadctl keeps sending the value until
+  the machine's own reading shows it, speed first, then incline.
+- **A standing belt takes no settings.** A speed or incline you choose while
+  the belt stands is not sent. It is kept, shown on the sliders, and applied
+  right after the next start. A speed command is never what sets a belt moving.
+- **Stepping off pauses the belt.** Many pads pause when nobody is on them and
+  resume at their minimum speed. With `restore_after_start` on, treadctl puts
+  your speed and incline back when you step on again.
+
 ## Your data
 
 Walks are plain CSV, yours to read with anything.
@@ -169,8 +195,9 @@ session_end = "/home/me/bin/after-walk"   # run after each saved walk
 language = "pl"                # pin the widget to one language
 ```
 
-With `restore_after_start` on, a speed chosen while the belt stands still is
-not sent to the treadmill. It becomes the speed the next start returns to.
+`restore_after_start` makes a start, and a resume after a pause, return to
+the speed and incline you last walked at. Without it, only values you pick
+while the belt stands are applied, and only to the next start.
 
 In the panel, the − and + buttons move speed by the treadmill's finest step,
 usually 0.1 km/h. The scroll wheel on the bar uses the larger `speed_step`.
@@ -227,6 +254,14 @@ for my own treadmill, and it was written with
 
 If you can program, improvements are welcome. If you can't, you can still add
 your own treadmill: see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Thanks
+
+To Jacek Becela, whose [omarchy-spacewalk](https://github.com/ncr/omarchy-spacewalk)
+drives the same treadmill and documents how it really behaves: commands lost
+during spin-up, a standing belt that takes no settings, the pause when you
+step off. treadctl's handling of all three follows his notes. He was also the
+first to test this project.
 
 ## Licence
 

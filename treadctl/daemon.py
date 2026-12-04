@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import json
 import os
@@ -19,12 +20,34 @@ SCAN_TIMEOUT_S = 15
 RETRY_S = 5
 HEARTBEAT_S = 5
 COMMAND_POLL_S = 0.1
+START_SETTLE_S = 1.0         # after the belt moves, before the first speed command
+RAMP_GRACE_S = 3.0           # a belt that just started is not yet at a speed worth remembering
+APPLY_RETRY_S = 2.0          # between checks that the machine took speed and incline
+APPLY_ATTEMPTS = 8
 SPEED_SETTLE_S = 20          # how long a requested speed counts as "on its way"
 INCLINE_SETTLE_S = 60        # incline motors are slow
 
 
 def log(*parts) -> None:
     print(*parts, flush=True)
+
+
+@contextlib.asynccontextmanager
+async def link(client):
+    """`async with client`, except that taking the link down cannot fail.
+
+    When the treadmill has already dropped the connection, the disconnect call
+    itself can raise (BlueZ reports no such connection). The link is gone
+    either way, and the error must not look like a failed session.
+    """
+    await client.connect()
+    try:
+        yield client
+    finally:
+        try:
+            await client.disconnect()
+        except Exception as exc:
+            log("link was already gone:", repr(exc))
 
 
 class Daemon:
@@ -46,6 +69,11 @@ class Daemon:
         self.targets: dict = {}
         self._speed_requests = 0
         self._stopping = False                      # belt is slowing down after a stop or pause
+        self._paused = False                        # the machine paused the belt (walker stepped off)
+        self._moving_since = 0.0
+        self._explicit_preset = False               # the user chose values while the belt stood still
+        self._apply_task = None                     # at most one loop pushes speed and incline
+        self.phase = None                           # what a start is waiting for, for the panel
         self.live: dict = {"connected": False, "state": "starting"}
         self._detail = None
         self._responses: dict[int, dict] = {}
@@ -83,7 +111,8 @@ class Daemon:
             "caps": self.caps,
             # what the sliders should show: a value on its way, and where Start will return to
             "targets": {key: (self.targets[key][0] if key in self.targets else None) for key in ("speed", "incline")},
-            "resume": dict(self.last_settings) if self.cfg.restore_after_start and self.last_settings["speed"] > 0 else None,
+            "resume": self._resume(),
+            "phase": self.phase,
             "ui": {"language": self.cfg.language},
             "data_dir": str(self.cfg.data_dir),
         }
@@ -91,6 +120,24 @@ class Daemon:
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(status), encoding="utf-8")
         tmp.replace(path)
+
+    def _wants_restore(self) -> bool:
+        """Whether a start should go back to remembered values: by setting, or
+        because the user picked them while the belt stood still."""
+        return self.cfg.restore_after_start or self._explicit_preset
+
+    def _resume(self) -> dict | None:
+        """What the next start returns to, for the sliders of a standing belt."""
+        if not self._wants_restore():
+            return None
+        if self.last_settings["speed"] <= 0 and self.last_settings["incline"] <= 0:
+            return None
+        return dict(self.last_settings)
+
+    def _set_phase(self, phase: dict | None) -> None:
+        if phase != self.phase:
+            self.phase = phase
+            self.write_status()
 
     def _settle_targets(self, speed: float, incline: float | None) -> None:
         """Forget a requested value once the belt has reached it, or clearly never will."""
@@ -167,7 +214,18 @@ class Daemon:
     async def _connected(self, device, name: str | None) -> None:
         from bleak import BleakClient
         gone = asyncio.Event()
-        async with BleakClient(device, timeout=20, disconnected_callback=lambda _: gone.set()) as client:
+        up = []
+
+        def on_disconnect(_):
+            # bleak reports every connection attempt BlueZ aborts before the one
+            # that works; only a disconnect of an established link ends the session
+            if up:
+                gone.set()
+
+        async with link(BleakClient(device, timeout=20, disconnected_callback=on_disconnect)) as client:
+            up.append(True)
+            self._paused = False
+            self._apply_task = None
             profile = profiles.pick(name or self.cfg.device_name, self.cfg.profile)
             services = client.services
 
@@ -209,10 +267,20 @@ class Daemon:
                     latest.clear()
                     latest.update(sample)
                     speed = sample.get("speed") or 0.0
+                    now = time.time()
                     if speed <= 0:
                         self._stopping = False
-                    elif not self._stopping:                   # a belt that is slowing down is not a setting
-                        self.last_settings = {"speed": speed, "incline": sample.get("incline") or 0.0}
+                        self._moving_since = 0.0
+                    else:
+                        self._moving_since = self._moving_since or now
+                        if not self._stopping:
+                            resume_if_paused()                 # for machines that send no "started" event
+                        driving = self._apply_task is not None and not self._apply_task.done()
+                        cruising = now - self._moving_since >= RAMP_GRACE_S
+                        # A belt slowing down, spinning up, or being driven to a
+                        # remembered speed is not showing a setting worth keeping.
+                        if cruising and not driving and not self._stopping:
+                            self.last_settings = {"speed": speed, "incline": sample.get("incline") or 0.0}
                     self._settle_targets(speed, sample.get("incline"))
                     self.tracker.feed(time.time(), sample)
                     self.live = {"connected": True, "state": "connected", "moving": speed > 0, "speed": speed,
@@ -221,8 +289,24 @@ class Daemon:
                 except Exception as exc:                       # never let one bad packet kill the link
                     log("bad data packet:", exc)
 
+            def resume_if_paused():
+                # Stepping back on a paused belt resumes it at the machine's own
+                # minimum. Put the walker's speed and incline back, as the vendor
+                # app does.
+                if not self._paused:
+                    return
+                self._paused = False
+                if has_cp and self._wants_restore():
+                    kick_apply(dict(self.last_settings))
+
             def on_status(_, payload):
-                event = ftms.parse_machine_status(bytes(payload))
+                try:
+                    handle_status(bytes(payload))
+                except Exception as exc:
+                    log("bad status packet:", exc)
+
+            def handle_status(payload: bytes):
+                event = ftms.parse_machine_status(payload)
                 log(f"machine status: {event['event']} ({event['raw']})")
                 self.tracker.machine_event(event["event"])
                 if event["event"] == "control_lost":
@@ -230,8 +314,10 @@ class Daemon:
                 elif event["event"] in ("stopped", "paused", "stopped_or_paused", "safety_stop", "reset"):
                     self.targets.clear()
                     self._stopping = True
+                    self._paused = event["event"] == "paused"
                 elif event["event"] == "started":
                     self._stopping = False
+                    resume_if_paused()
                 elif event["event"] == "target_speed_changed" and "value" in event:
                     self.targets["speed"] = (event["value"], time.time())      # changed on the machine itself
                 elif event["event"] == "target_incline_changed" and "value" in event:
@@ -243,10 +329,6 @@ class Daemon:
                     self._responses[response["request"]] = response
                     if not response["ok"]:
                         log(f"treadmill answered '{response['result']}' to request 0x{response['request']:02x}")
-
-            await client.start_notify(ftms.TREADMILL_DATA, on_data)
-            if services.get_characteristic(ftms.MACHINE_STATUS) is not None:
-                await client.start_notify(ftms.MACHINE_STATUS, on_status)
 
             async def send(packet: bytes) -> bool:
                 self._responses.pop(packet[0], None)
@@ -275,16 +357,6 @@ class Daemon:
                     return await send(packet)
                 return False
 
-            if has_cp:
-                await client.start_notify(ftms.CONTROL_POINT, on_response)
-                if not await take_control():
-                    log("treadmill did not grant remote control; logging only")
-                self.caps["control"] = self._control_granted
-                self._save_memory()
-
-            self.live = {"connected": True, "state": "connected"}
-            self.write_status()
-
             async def set_speed(value: float) -> bool:
                 value = capsmod.clamp(value, self.caps["speed"])
                 self.targets["speed"] = (value, time.time())
@@ -295,31 +367,70 @@ class Daemon:
                 self.targets["incline"] = (value, time.time())
                 return await command(ftms.cmd_set_incline(value))
 
+            def kick_apply(wanted: dict) -> None:
+                if self._apply_task is not None and not self._apply_task.done():
+                    return                                    # a start is already taking care of it
+                self._apply_task = asyncio.create_task(apply_settings(wanted, self._speed_requests))
+
             async def start_belt():
                 requests = self._speed_requests
-                remembered = dict(self.last_settings)        # before the ramp-up overwrites it
-                if not await command(ftms.cmd_start()) or not self.cfg.restore_after_start:
+                wanted = dict(self.last_settings) if self._wants_restore() else None
+                self._explicit_preset = False
+                self._set_phase({"name": "starting", "since": time.time()})
+                try:
+                    if not await command(ftms.cmd_start()):
+                        return
+                    for _ in range(150):                      # the machine counts down before the belt moves
+                        await asyncio.sleep(0.1)
+                        if (latest.get("speed") or 0) > 0:
+                            break
+                    else:
+                        return
+                finally:
+                    if self.phase and self.phase.get("name") == "starting":
+                        self._set_phase(None)
+                if wanted:
+                    await apply_settings(wanted, requests)
+
+            async def apply_settings(wanted: dict, requests: int):
+                """Bring the belt back to a remembered speed and incline.
+
+                Some treadmills drop, without any reply, a speed or incline sent
+                while the belt is still spinning up (seen on the UREVO SpaceWalk
+                3S). So nothing is assumed: each value is sent again until the
+                machine's own reading shows it. Speed goes first, incline after.
+                """
+                speed_limits, incline_limits = self.caps["speed"], self.caps["incline"]
+                speed = capsmod.clamp(wanted["speed"], speed_limits) if speed_limits else None
+                if speed is not None and speed <= speed_limits["min"]:
+                    speed = None                              # the belt starts at its minimum anyway
+                incline = capsmod.clamp(wanted["incline"], incline_limits) if incline_limits else None
+                if incline is not None and incline <= incline_limits["min"]:
+                    incline = None
+                if speed is None and incline is None:
                     return
-                for _ in range(150):                          # the machine counts down before the belt moves
-                    await asyncio.sleep(0.1)
-                    if (latest.get("speed") or 0) > 0:
-                        break
-                else:
-                    return
-                await asyncio.sleep(0.2)
-                if self._speed_requests != requests:          # the user already chose a speed themselves
-                    return
-                wants_speed = bool(self.caps["speed"]) and remembered["speed"] > self.caps["speed"]["min"]
-                if wants_speed:
-                    await set_speed(remembered["speed"])
-                if self.caps["incline"] and remembered["incline"] > self.caps["incline"]["min"]:
-                    await set_incline(remembered["incline"])
-                if not wants_speed:
-                    return
-                await asyncio.sleep(2.5)                      # some machines ignore a speed sent this early
-                still_slow = 0 < (latest.get("speed") or 0) <= self.caps["speed"]["min"] + 0.05
-                if still_slow and self._speed_requests == requests:
-                    await set_speed(remembered["speed"])
+                seen_incline = None
+                self._set_phase({"name": "setting", "since": time.time(), "speed": speed, "incline": incline})
+                try:
+                    await asyncio.sleep(START_SETTLE_S)
+                    for _ in range(APPLY_ATTEMPTS):
+                        if gone.is_set() or self._speed_requests != requests:
+                            return                            # link lost, or the user chose a speed themselves
+                        now_speed, now_incline = latest.get("speed") or 0.0, latest.get("incline")
+                        if now_speed <= 0:
+                            return                            # the belt stopped again
+                        if speed is not None and abs(now_speed - speed) >= 0.05:
+                            await set_speed(speed)
+                        elif incline is not None and now_incline is not None and abs(now_incline - incline) >= 0.25:
+                            if now_incline == seen_incline or seen_incline is None:
+                                await set_incline(incline)    # not moving towards it: ask (again)
+                            seen_incline = now_incline
+                        else:
+                            return                            # both in place
+                        await asyncio.sleep(APPLY_RETRY_S)
+                finally:
+                    if self.phase and self.phase.get("name") == "setting":
+                        self._set_phase(None)
 
             async def handle(words: list[str]):
                 verb = words[0]
@@ -327,7 +438,7 @@ class Daemon:
                 if not has_cp:
                     log("this treadmill has no control point; ignoring", verb)
                 elif verb == "start":
-                    asyncio.create_task(start_belt())
+                    self._apply_task = asyncio.create_task(start_belt())
                 elif verb == "stop":
                     self._stopping = speed > 0
                     await command(ftms.cmd_stop())
@@ -339,36 +450,62 @@ class Daemon:
                         self._stopping = True
                         await command(ftms.cmd_stop())
                     else:
-                        asyncio.create_task(start_belt())
+                        self._apply_task = asyncio.create_task(start_belt())
                 elif verb == "speed" and len(words) > 1 and self.caps["speed"]:
+                    limits = self.caps["speed"]
                     standing = speed <= 0
-                    presetting = standing and self.cfg.restore_after_start
-                    # the value a step is taken from: one still on its way, else the current one
-                    base = self.targets["speed"][0] if "speed" in self.targets else speed
-                    if presetting:
-                        base = self.last_settings["speed"] or self.caps["speed"]["min"]
+                    if standing:
+                        base = self.last_settings["speed"] or limits["min"]
+                    else:
+                        # a step is taken from a value still on its way, else from the current one
+                        base = self.targets["speed"][0] if "speed" in self.targets else speed
                     if words[1] in ("+", "-"):
-                        if standing and not presetting:
-                            return
                         target = base + (self.cfg.speed_step if words[1] == "+" else -self.cfg.speed_step)
                     else:
                         target = float(words[1].replace(",", "."))
                     self._speed_requests += 1
-                    if presetting:
-                        # Belt is still: remember it as the speed Start will return to.
-                        self.last_settings["speed"] = capsmod.clamp(target, self.caps["speed"])
-                        self._save_memory()
-                        self.write_status()
+                    if standing:
+                        preset("speed", capsmod.clamp(target, limits))
                     else:
                         await set_speed(target)
                 elif verb == "incline" and len(words) > 1 and self.caps["incline"]:
                     limits = self.caps["incline"]
-                    if words[1] in ("+", "-"):
+                    standing = speed <= 0
+                    if standing:
+                        base = self.last_settings["incline"]
+                    else:
                         base = self.targets["incline"][0] if "incline" in self.targets else (latest.get("incline") or 0.0)
+                    if words[1] in ("+", "-"):
                         target = base + (limits["step"] if words[1] == "+" else -limits["step"])
                     else:
                         target = float(words[1].replace(",", "."))
-                    await set_incline(target)
+                    if standing:
+                        preset("incline", capsmod.clamp(target, limits))
+                    else:
+                        await set_incline(target)
+
+            def preset(key: str, value: float) -> None:
+                """A belt that stands still takes neither speed nor incline (and a
+                speed sent to it must never be what sets it moving). The value is
+                kept and applied after the next start."""
+                self.last_settings[key] = value
+                self._explicit_preset = True
+                self._save_memory()
+                self.write_status()
+
+            # Subscribe only now: the callbacks use the helpers defined above.
+            await client.start_notify(ftms.TREADMILL_DATA, on_data)
+            if services.get_characteristic(ftms.MACHINE_STATUS) is not None:
+                await client.start_notify(ftms.MACHINE_STATUS, on_status)
+            if has_cp:
+                await client.start_notify(ftms.CONTROL_POINT, on_response)
+                if not await take_control():
+                    log("treadmill did not grant remote control; logging only")
+                self.caps["control"] = self._control_granted
+                self._save_memory()
+
+            self.live = {"connected": True, "state": "connected"}
+            self.write_status()
 
             commands = config.commands_path()
             commands.write_text("")                           # never replay clicks made while offline
@@ -440,7 +577,10 @@ async def discover(timeout: float = 10.0) -> list[dict]:
     found = []
     for device, adv in (await BleakScanner.discover(timeout=timeout, return_adv=True)).values():
         name = adv.local_name or device.name
+        # FTMS requires the service in the advertisement's service data; some
+        # machines list it among their service UUIDs as well, some only there.
         uuids = {uuid.lower() for uuid in (adv.service_uuids or [])}
+        uuids |= {uuid.lower() for uuid in (adv.service_data or {})}
         profile = next((p for p in known if p.matches(name)), None)
         if ftms.SERVICE in uuids or profile:
             found.append({"device": device, "address": device.address, "name": name or "",

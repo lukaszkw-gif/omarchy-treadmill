@@ -166,8 +166,9 @@ idle_end_s = 300         # standing still this long ends the session
 
 [control]
 speed_step = 0.5         # step of the scroll wheel and `treadctl speed +`, km/h
-# After start, go back to the last speed and incline instead of the minimum.
-# The belt accelerates on its own, so turn this on only if you want that.
+# After a start, and when you step back on a belt the machine paused, go back
+# to the last speed and incline instead of the minimum. The belt accelerates
+# on its own, so turn this on only if you want that.
 restore_after_start = false
 
 # Limits normally come from the treadmill or its profile. Set them here only

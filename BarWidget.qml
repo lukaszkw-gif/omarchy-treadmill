@@ -244,7 +244,23 @@ Panel {
   readonly property real inclineShown: {
     if (askedIncline > -1000) return askedIncline
     if (typeof targets.incline === "number") return targets.incline
+    if (!moving && resume && typeof resume.incline === "number") return resume.incline
     return incline
+  }
+  // A start takes the machine a few seconds, and it accepts speed only once
+  // the belt is up. Say what is going on, so Start does not look dead.
+  readonly property var beltPhase: connected && st.phase ? st.phase : null
+  readonly property string phaseText: {
+    if (!beltPhase) return ""
+    if (beltPhase.name === "starting")
+      return root.t("state.starting").arg(Math.max(0, Math.round((st.updated || 0) - (beltPhase.since || 0))))
+    if (beltPhase.name === "setting") {
+      if (typeof beltPhase.speed === "number" && Math.abs(speed - beltPhase.speed) >= 0.05)
+        return root.t("state.settingSpeed").arg(num(beltPhase.speed, 1))
+      if (typeof beltPhase.incline === "number")
+        return root.t("state.settingIncline").arg(beltPhase.incline.toFixed(0))
+    }
+    return ""
   }
   function snap(value, limits) {
     if (!limits) return value
@@ -258,9 +274,10 @@ Panel {
     askedSpeedTimer.restart()
     send(["speed", askedSpeed.toFixed(2)])
   }
-  function nudgeSpeed(delta) {
-    // Standing still, a nudge only makes sense when it presets the speed Start returns to.
-    if (!speedLimits || (!moving && !resume)) return
+  // From the bar (scroll wheel) a nudge on a standing belt is ignored unless a
+  // start speed is already in play: a stray scroll should not create one.
+  function nudgeSpeed(delta, fromPanel) {
+    if (!speedLimits || (!moving && !resume && !fromPanel)) return
     setSpeed(speedShown + delta)
   }
   function setIncline(value) {
@@ -419,6 +436,7 @@ Panel {
                 text: !root.fresh ? root.t("state.serviceDown")
                       : root.st.state === "setup-needed" ? root.t("state.setupNeeded")
                       : !root.connected ? root.t("state.disconnected")
+                      : root.phaseText !== "" ? root.phaseText
                       : root.moving ? (root.hasIncline
                           ? root.t("state.walkingIncline").arg(root.num(root.speed, 1)).arg(root.incline.toFixed(0))
                           : root.t("state.walking").arg(root.num(root.speed, 1)))
@@ -481,7 +499,7 @@ Panel {
               id: speedRow
               width: parent.width
               spacing: Style.space(8)
-              Action { id: slower; text: "−"; onClicked: root.nudgeSpeed(-root.fineStep) }
+              Action { id: slower; text: "−"; onClicked: root.nudgeSpeed(-root.fineStep, true) }
               PanelSlider {
                 id: speedSlider
                 bar: root.bar
@@ -493,7 +511,7 @@ Panel {
                 value: Math.max(minimum, root.speedShown)
                 onReleased: function(v) { root.setSpeed(v) }
               }
-              Action { id: faster; text: "+"; onClicked: root.nudgeSpeed(root.fineStep) }
+              Action { id: faster; text: "+"; onClicked: root.nudgeSpeed(root.fineStep, true) }
             }
             Item {
               width: parent.width
@@ -534,7 +552,8 @@ Panel {
             opacity: enabled ? 1 : 0.4
             Heading {
               title: root.t("section.incline")
-              aside: (inclineSlider.dragging ? root.snap(inclineSlider.liveValue, root.inclineLimits) : root.incline).toFixed(0) + "%"
+              aside: (inclineSlider.dragging ? root.snap(inclineSlider.liveValue, root.inclineLimits)
+                      : root.moving ? root.incline : root.inclineShown).toFixed(0) + "%"
             }
             Row {
               id: inclineRow
