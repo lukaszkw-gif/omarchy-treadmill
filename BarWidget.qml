@@ -16,7 +16,7 @@ Panel {
   readonly property string home: Quickshell.env("HOME")
   readonly property string stateHome: Quickshell.env("XDG_STATE_HOME") || (home + "/.local/state")
   readonly property string statusFile: stateHome + "/treadctl/status.json"
-  readonly property string cli: home + "/.local/bin/treadctl"
+  readonly property string commandsFile: stateHome + "/treadctl/commands"
 
   property var st: null
   readonly property bool fresh: st !== null && (Date.now() / 1000 - (st.updated || 0)) < 20
@@ -135,7 +135,7 @@ Panel {
     anchors.verticalCenter: parent.verticalCenter
     height: Math.round((root.bar ? Style.font.body : 14) * 1.65)
     width: Math.round(height * 0.9)
-    property color ink: root.opened && root.bar ? root.bar.urgent : (root.bar ? root.bar.barForeground : "white")
+    property color ink: root.bar ? root.bar.barForeground : "white"
     onInkChanged: requestPaint()
     onPaint: {
       var c = getContext("2d")
@@ -192,7 +192,7 @@ Panel {
       anchors.fill: parent
       anchors.margins: -6
       onClicked: root.toggle()
-      onWheel: (w) => root.send(["speed", w.angleDelta.y > 0 ? "+" : "-"])
+      onWheel: (w) => root.nudgeSpeed(w.angleDelta.y > 0 ? root.wheelStep : -root.wheelStep)
     }
   }
 
@@ -203,10 +203,71 @@ Panel {
       onStreamFinished: { try { root.st = JSON.parse(this.text) } catch (e) {} }
     }
   }
-  Process { id: sender }
-  function send(words) {
-    sender.command = [root.cli].concat(words)
+  // Commands are appended to the file the daemon polls. Words reach the shell
+  // as arguments, never as script text. Quick clicks queue up instead of being lost.
+  property var outbox: []
+  Process {
+    id: sender
+    onExited: root.flush()
+  }
+  function flush() {
+    if (sender.running || root.outbox.length === 0) return
+    var words = root.outbox[0]
+    root.outbox = root.outbox.slice(1)
+    sender.command = ["sh", "-c", "printf '%s\\n' \"$*\" >> \"$0\"", root.commandsFile].concat(words)
     sender.running = true
+  }
+  function send(words) {
+    root.outbox = root.outbox.concat([words])
+    root.flush()
+  }
+
+  // ---------- what the sliders show ----------
+  // A slider follows the value that was asked for, not the belt catching up
+  // with it: first the click itself, then the daemon's pending target, and
+  // only then the measured value.
+  property real askedSpeed: -1
+  property real askedIncline: -1000
+  Timer { id: askedSpeedTimer; interval: 3000; onTriggered: root.askedSpeed = -1 }
+  Timer { id: askedInclineTimer; interval: 3000; onTriggered: root.askedIncline = -1000 }
+  readonly property var targets: st && st.targets ? st.targets : ({})
+  readonly property var resume: st && st.resume ? st.resume : null
+  readonly property real fineStep: speedLimits && speedLimits.step > 0 ? speedLimits.step : 0.1
+  readonly property real wheelStep: Math.max(speedStep, fineStep)
+  readonly property real speedShown: {
+    if (askedSpeed >= 0) return askedSpeed
+    if (moving && typeof targets.speed === "number") return targets.speed
+    if (moving) return speed
+    if (resume && resume.speed > 0) return resume.speed
+    return speedLimits ? speedLimits.min : 0
+  }
+  readonly property real inclineShown: {
+    if (askedIncline > -1000) return askedIncline
+    if (typeof targets.incline === "number") return targets.incline
+    return incline
+  }
+  function snap(value, limits) {
+    if (!limits) return value
+    var step = limits.step > 0 ? limits.step : 0.1
+    var snapped = Math.round(value / step) * step
+    return Math.min(limits.max, Math.max(limits.min, Number(snapped.toFixed(2))))
+  }
+  function setSpeed(value) {
+    if (!speedLimits) return
+    askedSpeed = snap(value, speedLimits)
+    askedSpeedTimer.restart()
+    send(["speed", askedSpeed.toFixed(2)])
+  }
+  function nudgeSpeed(delta) {
+    // Standing still, a nudge only makes sense when it presets the speed Start returns to.
+    if (!speedLimits || (!moving && !resume)) return
+    setSpeed(speedShown + delta)
+  }
+  function setIncline(value) {
+    if (!inclineLimits) return
+    askedIncline = snap(value, inclineLimits)
+    askedInclineTimer.restart()
+    send(["incline", askedIncline.toFixed(1)])
   }
   Timer {
     interval: 1000; running: true; repeat: true; triggeredOnStart: true
@@ -222,9 +283,8 @@ Panel {
     bar: root.bar
     text: root.label
     horizontalMargin: 8
-    active: root.opened
     onPressed: root.toggle()
-    onWheelMoved: function(delta) { root.send(["speed", delta > 0 ? "+" : "-"]) }
+    onWheelMoved: function(delta) { root.nudgeSpeed(delta > 0 ? root.wheelStep : -root.wheelStep) }
   }
 
   // ---------- small building blocks ----------
@@ -246,6 +306,56 @@ Panel {
     fontFamily: root.font
     bordered: true
   }
+  // A ruler under a slider: fine marks, taller ones at whole numbers, labelled.
+  component Ruler: Item {
+    id: ruler
+    property var limits: null
+    readonly property real range: limits ? Math.max(0.0001, limits.max - limits.min) : 1
+    // the finest mark that still leaves four pixels between neighbours
+    readonly property real minor: {
+      if (!limits || width <= 0) return 1
+      var candidates = [0.1, 0.2, 0.5, 1, 2, 5, 10]
+      for (var i = 0; i < candidates.length; i++)
+        if (candidates[i] >= (limits.step || 0.1) - 0.0001 && width * candidates[i] / range >= 4) return candidates[i]
+      return 10
+    }
+    readonly property real major: {
+      var candidates = [1, 2, 5, 10, 20]
+      for (var i = 0; i < candidates.length; i++)
+        if (candidates[i] >= minor && width * candidates[i] / range >= Style.space(26)) return candidates[i]
+      return 20
+    }
+    readonly property int marks: limits ? Math.floor(range / minor + 0.0001) + 1 : 0
+    function multiple(value, of) { return Math.abs(value / of - Math.round(value / of)) < 0.001 }
+    implicitHeight: Style.space(7) + numbers.implicitHeight
+    Plain { id: numbers; visible: false; text: "0"; font.pixelSize: Style.font.caption }
+    Repeater {
+      model: ruler.marks
+      Item {
+        required property int index
+        readonly property real value: ruler.limits.min + index * ruler.minor
+        readonly property bool whole: ruler.multiple(value, ruler.major)
+        readonly property bool half: !whole && ruler.minor < 0.5 && ruler.multiple(value, 0.5)
+        readonly property real at: ruler.width * (value - ruler.limits.min) / ruler.range
+        x: (LayoutMirroring.enabled ? ruler.width - at : at)
+        Rectangle {
+          x: -width / 2
+          width: 1
+          height: parent.whole ? Style.space(6) : parent.half ? Style.space(4) : Style.space(2)
+          color: parent.whole ? root.fg : root.dim
+        }
+        Plain {
+          visible: parent.whole
+          anchors.horizontalCenter: parent.left
+          y: Style.space(7)
+          text: Math.round(parent.value)
+          color: root.dim
+          font.pixelSize: Style.font.caption
+        }
+      }
+    }
+  }
+
   component Heading: Item {
     property string title: ""
     property string aside: ""
@@ -279,10 +389,22 @@ Panel {
         anchors.fill: parent
         clip: true
         ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+        ScrollBar.vertical.policy: column.implicitHeight > height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
+        Binding {
+          target: scroller.contentItem
+          property: "interactive"
+          value: column.implicitHeight > scroller.height
+        }
+
+        // Frames at the very edge sit on the clip line and lose a side under
+        // fractional scaling, so keep the content a hair inside it.
+        readonly property real edge: Math.max(1, Style.space(2))
+        contentWidth: availableWidth
 
         Column {
           id: column
-          width: scroller.availableWidth
+          x: scroller.edge
+          width: scroller.availableWidth - 2 * scroller.edge
           spacing: Style.space(14)
 
           // ---------- header ----------
@@ -314,7 +436,7 @@ Panel {
             width: parent.width
             columns: 4
             columnSpacing: Style.space(10)
-            readonly property real cell: (column.width - 30) / 4
+            readonly property real cell: (width - 3 * columnSpacing) / 4
             Tile { width: live.cell; value: root.session ? root.km(root.session.distance_m) : ""; caption: root.t("tile.distance") }
             Tile { width: live.cell; value: root.session ? root.clock(root.session.elapsed_s) : ""; caption: root.t("tile.time") }
             Tile { width: live.cell; value: root.session ? root.count(root.session.steps) : ""; caption: root.t("tile.steps"); visible: root.caps !== null && root.caps.steps === true }
@@ -331,14 +453,16 @@ Panel {
             text: root.t("note.readOnly")
           }
           Row {
+            id: belt
             visible: root.canControl || !root.connected
             width: parent.width
             spacing: Style.space(8)
             enabled: root.connected && root.canControl
             opacity: enabled ? 1 : 0.4
-            Action { width: (column.width - 16) / 3; iconText: "▶"; text: root.t("button.start"); onClicked: root.send(["start"]) }
-            Action { width: (column.width - 16) / 3; iconText: "⏸"; text: root.t("button.pause"); onClicked: root.send(["pause"]) }
-            Action { width: (column.width - 16) / 3; iconText: "■"; text: root.t("button.stop"); onClicked: root.send(["stop"]) }
+            readonly property real cell: (width - 2 * spacing) / 3
+            Action { width: belt.cell; iconText: "▶"; text: root.t("button.start"); onClicked: root.send(["start"]) }
+            Action { width: belt.cell; iconText: "⏸"; text: root.t("button.pause"); onClicked: root.send(["pause"]) }
+            Action { width: belt.cell; iconText: "■"; text: root.t("button.stop"); onClicked: root.send(["stop"]) }
           }
 
           // ---------- speed ----------
@@ -350,38 +474,52 @@ Panel {
             opacity: enabled ? 1 : 0.4
             Heading {
               title: root.t("section.speed")
-              aside: root.num(speedSlider.dragging ? speedSlider.liveValue : root.speed, 1) + " km/h"
+              aside: root.num(speedSlider.dragging ? root.snap(speedSlider.liveValue, root.speedLimits)
+                              : root.moving ? root.speed : root.speedShown, 1) + " km/h"
             }
             Row {
+              id: speedRow
               width: parent.width
               spacing: Style.space(8)
-              Action { id: slower; text: "−"; onClicked: root.send(["speed", "-"]) }
+              Action { id: slower; text: "−"; onClicked: root.nudgeSpeed(-root.fineStep) }
               PanelSlider {
                 id: speedSlider
                 bar: root.bar
-                width: parent.width - slower.width - faster.width - Style.space(16)
+                width: parent.width - slower.width - faster.width - 2 * speedRow.spacing
                 anchors.verticalCenter: parent.verticalCenter
                 minimum: root.speedLimits ? root.speedLimits.min : 1
                 maximum: root.speedLimits ? root.speedLimits.max : 6
-                step: root.speedStep
-                value: Math.max(minimum, root.speed)
-                onReleased: function(v) { root.send(["speed", v.toFixed(1)]) }
+                step: root.fineStep
+                value: Math.max(minimum, root.speedShown)
+                onReleased: function(v) { root.setSpeed(v) }
               }
-              Action { id: faster; text: "+"; onClicked: root.send(["speed", "+"]) }
+              Action { id: faster; text: "+"; onClicked: root.nudgeSpeed(root.fineStep) }
+            }
+            Item {
+              width: parent.width
+              implicitHeight: speedRuler.implicitHeight
+              Ruler {
+                id: speedRuler
+                limits: root.speedLimits
+                // lined up with the slider's track, which is inset by half a knob
+                x: speedSlider.x + speedSlider.knobSize / 2
+                width: Math.max(0, speedSlider.width - speedSlider.knobSize)
+              }
             }
             Row {
               id: speedPresets
               width: parent.width
               spacing: Style.space(8)
               readonly property var values: root.presets(root.speedLimits, 5, true)
+              readonly property real cell: (width - spacing * (values.length - 1)) / Math.max(1, values.length)
               Repeater {
                 model: speedPresets.values
                 Action {
                   required property var modelData
-                  width: (column.width - speedPresets.spacing * (speedPresets.values.length - 1)) / speedPresets.values.length
+                  width: speedPresets.cell
                   text: modelData + " km/h"
-                  selected: root.moving && Math.abs(root.speed - modelData) < 0.05
-                  onClicked: root.send(["speed", modelData + ""])
+                  selected: (root.moving || root.resume !== null) && Math.abs(root.speedShown - modelData) < 0.05
+                  onClicked: root.setSpeed(modelData)
                 }
               }
             }
@@ -396,40 +534,42 @@ Panel {
             opacity: enabled ? 1 : 0.4
             Heading {
               title: root.t("section.incline")
-              aside: (inclineSlider.dragging ? inclineSlider.liveValue : root.incline).toFixed(0) + "%"
+              aside: (inclineSlider.dragging ? root.snap(inclineSlider.liveValue, root.inclineLimits) : root.incline).toFixed(0) + "%"
             }
             Row {
+              id: inclineRow
               width: parent.width
               spacing: Style.space(8)
-              Action { id: lower; text: "−"; onClicked: root.send(["incline", "-"]) }
+              Action { id: lower; text: "−"; onClicked: root.setIncline(root.inclineShown - root.inclineLimits.step) }
               PanelSlider {
                 id: inclineSlider
                 bar: root.bar
-                width: parent.width - lower.width - higher.width - Style.space(16)
+                width: parent.width - lower.width - higher.width - 2 * inclineRow.spacing
                 anchors.verticalCenter: parent.verticalCenter
                 minimum: root.inclineLimits ? root.inclineLimits.min : 0
                 maximum: root.inclineLimits ? root.inclineLimits.max : 9
                 step: root.inclineLimits ? root.inclineLimits.step : 1
                 integer: step >= 1
                 tickCount: step >= 1 ? Math.min(16, Math.round(maximum - minimum) + 1) : 0
-                value: root.incline
-                onReleased: function(v) { root.send(["incline", v.toFixed(1)]) }
+                value: root.inclineShown
+                onReleased: function(v) { root.setIncline(v) }
               }
-              Action { id: higher; text: "+"; onClicked: root.send(["incline", "+"]) }
+              Action { id: higher; text: "+"; onClicked: root.setIncline(root.inclineShown + root.inclineLimits.step) }
             }
             Row {
               id: inclinePresets
               width: parent.width
               spacing: Style.space(8)
               readonly property var values: root.presets(root.inclineLimits, 4, false)
+              readonly property real cell: (width - spacing * (values.length - 1)) / Math.max(1, values.length)
               Repeater {
                 model: inclinePresets.values
                 Action {
                   required property var modelData
-                  width: (column.width - inclinePresets.spacing * (inclinePresets.values.length - 1)) / inclinePresets.values.length
+                  width: inclinePresets.cell
                   text: modelData + "%"
-                  selected: root.connected && Math.round(root.incline) === modelData
-                  onClicked: root.send(["incline", modelData + ""])
+                  selected: root.connected && Math.round(root.inclineShown) === modelData
+                  onClicked: root.setIncline(modelData)
                 }
               }
             }
@@ -443,7 +583,7 @@ Panel {
             width: parent.width
             columns: 4
             columnSpacing: Style.space(10)
-            readonly property real cell: (column.width - 30) / 4
+            readonly property real cell: (width - 3 * columnSpacing) / 4
             Tile { width: day.cell; value: root.km(root.today.distance_m); caption: root.t("tile.distance") }
             Tile { width: day.cell; value: root.duration(root.today.elapsed_s); caption: root.t("tile.time") }
             Tile { width: day.cell; value: root.count(root.today.steps); caption: root.t("tile.steps"); visible: root.today.steps > 0 || (root.caps !== null && root.caps.steps === true) }

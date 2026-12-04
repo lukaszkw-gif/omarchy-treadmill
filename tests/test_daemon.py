@@ -251,19 +251,115 @@ class DaemonTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(treadmill.writes, ["00", "0801", "00", "0801"])
         await self.disconnect(treadmill)
 
+    async def moving(self, treadmill, speed, incline=0.0, elapsed=10):
+        self.clock.now += 1
+        treadmill.notify(ftms.TREADMILL_DATA, ftms.encode_treadmill_data(
+            speed=speed, distance_m=elapsed, incline=incline, elapsed_s=elapsed))
+
     async def test_start_restores_last_speed_and_incline_when_enabled(self):
         self.cfg.restore_after_start = True
         treadmill = FakeTreadmill()
         await self.connect(treadmill)
         self.daemon.last_settings = {"speed": 3.5, "incline": 6.0}
+        self.assertEqual(self.status()["resume"], None)          # status not rewritten yet
         await self.command("start")
-        self.clock.now += 1
-        treadmill.notify(ftms.TREADMILL_DATA, ftms.encode_treadmill_data(speed=1.0, distance_m=0, elapsed_s=1))
-        self.daemon.last_settings = {"speed": 3.5, "incline": 6.0}       # the 1 km/h ramp-up must not overwrite it
-        await asyncio.sleep(1.7)
+        await self.moving(treadmill, 1.0, elapsed=1)             # belt starts at its minimum
+        await asyncio.sleep(0.6)
         self.assertEqual(treadmill.writes, ["00", "07", "025e01", "033c00"])
+        await self.moving(treadmill, 3.5, 6.0, elapsed=2)        # the machine took the speed
+        await asyncio.sleep(2.8)
+        self.assertEqual(treadmill.writes, ["00", "07", "025e01", "033c00"], "no repeat once the speed arrived")
         await self.disconnect(treadmill)
 
+    async def test_start_repeats_the_speed_if_the_machine_ignored_it(self):
+        self.cfg.restore_after_start = True
+        treadmill = FakeTreadmill()
+        await self.connect(treadmill)
+        self.daemon.last_settings = {"speed": 3.5, "incline": 0.0}
+        await self.command("start")
+        await self.moving(treadmill, 1.0, elapsed=1)
+        await asyncio.sleep(3.3)                                 # still crawling at 1 km/h
+        self.assertEqual(treadmill.writes, ["00", "07", "025e01", "025e01"])
+        await self.disconnect(treadmill)
+
+    async def test_start_does_not_override_a_speed_the_user_just_chose(self):
+        self.cfg.restore_after_start = True
+        treadmill = FakeTreadmill()
+        await self.connect(treadmill)
+        self.daemon.last_settings = {"speed": 5.0, "incline": 0.0}
+        await self.command("start")
+        await self.moving(treadmill, 1.0, elapsed=1)
+        await self.command("speed 2")                            # typed during the ramp-up
+        await asyncio.sleep(0.5)
+        self.assertNotIn(ftms.cmd_set_speed(5.0).hex(), treadmill.writes)
+        self.assertEqual(treadmill.writes[-1], ftms.cmd_set_speed(2.0).hex())
+        await self.disconnect(treadmill)
+
+    async def test_requested_speed_is_reported_until_the_belt_reaches_it(self):
+        treadmill = FakeTreadmill()
+        await self.connect(treadmill)
+        await self.moving(treadmill, 3.0)
+        await self.command("speed 4.2")
+        await self.moving(treadmill, 3.2)                        # belt on its way
+        self.assertEqual(self.status()["targets"], {"speed": 4.2, "incline": None})
+        await self.command("speed +")                            # a step is taken from the target, not the lagging belt
+        self.assertEqual(treadmill.writes[-1], ftms.cmd_set_speed(4.7).hex())
+        await self.moving(treadmill, 4.7)
+        self.assertEqual(self.status()["targets"]["speed"], None)
+        await self.command("incline 5")
+        await self.moving(treadmill, 4.7, incline=2.0)
+        self.assertEqual(self.status()["targets"]["incline"], 5.0)
+        await self.moving(treadmill, 4.7, incline=5.0)
+        self.assertEqual(self.status()["targets"]["incline"], None)
+        await self.disconnect(treadmill)
+
+    async def test_target_is_dropped_when_the_belt_stops(self):
+        treadmill = FakeTreadmill()
+        await self.connect(treadmill)
+        await self.moving(treadmill, 3.0)
+        await self.command("speed 5")
+        treadmill.notify(ftms.MACHINE_STATUS, bytes.fromhex("0201"))
+        await self.moving(treadmill, 0.0)
+        self.assertEqual(self.status()["targets"]["speed"], None)
+        await self.disconnect(treadmill)
+
+    async def test_speed_set_while_standing_presets_the_next_start(self):
+        self.cfg.restore_after_start = True
+        treadmill = FakeTreadmill()
+        await self.connect(treadmill)
+        await self.command("speed 3.4")
+        self.assertEqual(treadmill.writes, ["00"], "nothing is sent to a belt that stands still")
+        self.assertEqual(self.status()["resume"]["speed"], 3.4)
+        await self.command("speed +")
+        self.assertEqual(self.status()["resume"]["speed"], 3.9)
+        await self.command("speed 99")
+        self.assertEqual(self.status()["resume"]["speed"], 6.0)
+        memory = json.loads((config.state_dir() / "memory.json").read_text())
+        self.assertEqual(memory["last_settings"]["speed"], 6.0)      # survives a daemon restart
+        await self.disconnect(treadmill)
+
+    async def test_without_restore_a_standing_belt_ignores_steps(self):
+        treadmill = FakeTreadmill()
+        await self.connect(treadmill)
+        await self.command("speed +")
+        self.assertEqual(treadmill.writes, ["00"])
+        self.assertIsNone(self.status()["resume"])
+        await self.disconnect(treadmill)
+
+    async def test_slowing_down_does_not_overwrite_the_remembered_speed(self):
+        treadmill = FakeTreadmill()
+        await self.connect(treadmill)
+        await self.moving(treadmill, 4.0, elapsed=10)
+        await self.command("stop")
+        await self.moving(treadmill, 2.5, elapsed=11)            # belt running down
+        await self.moving(treadmill, 1.0, elapsed=12)
+        await self.moving(treadmill, 0.0, elapsed=12)
+        self.assertEqual(self.daemon.last_settings["speed"], 4.0)
+        await self.disconnect(treadmill)
+
+    def test_target_events_from_the_machine_carry_their_value(self):
+        self.assertEqual(ftms.parse_machine_status(bytes.fromhex("055e01"))["value"], 3.5)
+        self.assertEqual(ftms.parse_machine_status(bytes.fromhex("063c00"))["value"], 6.0)
 
 if __name__ == "__main__":
     unittest.main()

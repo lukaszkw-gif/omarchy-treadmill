@@ -45,7 +45,7 @@ class Config:
     data_dir: Path = field(default_factory=default_data_dir)
     min_distance_m: int = 20          # shorter sessions are accidental starts and are dropped
     idle_end_s: int = 300             # standing still this long ends the session
-    speed_step: float = 0.5           # step of the +/- buttons and the scroll wheel
+    speed_step: float = 0.5           # step of the scroll wheel and `treadctl speed +`
     restore_after_start: bool = False  # after start, return to the last speed and incline
     speed_limits: dict | None = None  # {"min","max","step"}: overrides profile and machine
     incline_limits: dict | None = None
@@ -165,7 +165,7 @@ min_distance_m = 20      # shorter sessions are treated as accidental starts
 idle_end_s = 300         # standing still this long ends the session
 
 [control]
-speed_step = 0.5         # step of the +/- buttons and the scroll wheel, km/h
+speed_step = 0.5         # step of the scroll wheel and `treadctl speed +`, km/h
 # After start, go back to the last speed and incline instead of the minimum.
 # The belt accelerates on its own, so turn this on only if you want that.
 restore_after_start = false

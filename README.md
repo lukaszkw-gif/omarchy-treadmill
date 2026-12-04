@@ -129,6 +129,26 @@ By default they live in `~/.local/share/treadctl/data`. Walks shorter than
 20 metres are treated as accidental starts and dropped. A walk ends when you
 stop the belt, or after five minutes of standing still.
 
+### Analyse it your own way
+
+Nothing is locked inside an app or an account. The files stay on your
+computer, in a format every tool reads, so what you do with them is up to you:
+
+- open `sessions.csv` in LibreOffice Calc or any spreadsheet and chart your
+  weeks and months;
+- load it into Python, R or a notebook and ask your own questions, such as
+  how your pace changes with incline;
+- feed it to your own dashboard, habit tracker or health log. The
+  `session_end` hook below runs a command of yours after every walk, with the
+  walk's numbers in `TREADCTL_*` environment variables;
+- keep the per-second files to see exactly how a single walk went.
+
+For example, kilometres per month from the command line:
+
+```bash
+awk -F, 'NR>1 {km[substr($1,1,7)] += $4/1000} END {for (m in km) printf "%s  %.1f km\n", m, km[m]}' ~/.local/share/treadctl/data/sessions.csv | sort
+```
+
 ## Settings
 
 Everything is optional. `treadctl config --init` writes a commented example
@@ -139,7 +159,7 @@ to `~/.config/treadctl/config.toml`. The settings people change most:
 dir = "~/treadmill"            # where walks are saved
 
 [control]
-speed_step = 0.5               # step of + / - and the scroll wheel
+speed_step = 0.5               # step of the scroll wheel and `treadctl speed +`
 restore_after_start = true     # after start, return to the last speed and incline
 
 [hooks]
@@ -148,6 +168,12 @@ session_end = "/home/me/bin/after-walk"   # run after each saved walk
 [ui]
 language = "pl"                # pin the widget to one language
 ```
+
+With `restore_after_start` on, a speed chosen while the belt stands still is
+not sent to the treadmill. It becomes the speed the next start returns to.
+
+In the panel, the − and + buttons move speed by the treadmill's finest step,
+usually 0.1 km/h. The scroll wheel on the bar uses the larger `speed_step`.
 
 The widget follows the Omarchy language. It ships in English and Polish;
 other languages fall back to English until someone adds a catalog in `i18n/`.

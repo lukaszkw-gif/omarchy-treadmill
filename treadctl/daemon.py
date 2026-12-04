@@ -18,7 +18,9 @@ from .store import Store
 SCAN_TIMEOUT_S = 15
 RETRY_S = 5
 HEARTBEAT_S = 5
-COMMAND_POLL_S = 0.3
+COMMAND_POLL_S = 0.1
+SPEED_SETTLE_S = 20          # how long a requested speed counts as "on its way"
+INCLINE_SETTLE_S = 60        # incline motors are slow
 
 
 def log(*parts) -> None:
@@ -36,7 +38,14 @@ class Daemon:
         self.tracker = Tracker(self, cfg.idle_end_s, cfg.min_distance_m, memory.get("last_end"))
         self.caps = memory.get("caps")              # last known, so the bar can draw controls while offline
         self.device = memory.get("device")
-        self.last_settings = {"speed": 0.0, "incline": 0.0}   # while the belt was last moving
+        # speed and incline while the belt was last moving; Start returns to them when enabled
+        remembered = memory.get("last_settings") or {}
+        self.last_settings = {"speed": float(remembered.get("speed") or 0.0),
+                              "incline": float(remembered.get("incline") or 0.0)}
+        # values we asked for that the belt has not reached yet: {"speed": (value, since), ...}
+        self.targets: dict = {}
+        self._speed_requests = 0
+        self._stopping = False                      # belt is slowing down after a stop or pause
         self.live: dict = {"connected": False, "state": "starting"}
         self._detail = None
         self._responses: dict[int, dict] = {}
@@ -53,8 +62,8 @@ class Daemon:
 
     def _save_memory(self) -> None:
         tmp = self._memory_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"last_end": self.tracker.last_end, "caps": self.caps, "device": self.device}),
-                       encoding="utf-8")
+        tmp.write_text(json.dumps({"last_end": self.tracker.last_end, "caps": self.caps, "device": self.device,
+                                   "last_settings": self.last_settings}), encoding="utf-8")
         tmp.replace(self._memory_path)
 
     def write_status(self) -> None:
@@ -72,6 +81,9 @@ class Daemon:
             "recent": self.store.recent(),
             "device": self.device,
             "caps": self.caps,
+            # what the sliders should show: a value on its way, and where Start will return to
+            "targets": {key: (self.targets[key][0] if key in self.targets else None) for key in ("speed", "incline")},
+            "resume": dict(self.last_settings) if self.cfg.restore_after_start and self.last_settings["speed"] > 0 else None,
             "ui": {"language": self.cfg.language},
             "data_dir": str(self.cfg.data_dir),
         }
@@ -79,6 +91,18 @@ class Daemon:
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(status), encoding="utf-8")
         tmp.replace(path)
+
+    def _settle_targets(self, speed: float, incline: float | None) -> None:
+        """Forget a requested value once the belt has reached it, or clearly never will."""
+        now = time.time()
+        if "speed" in self.targets:
+            value, since = self.targets["speed"]
+            if abs(speed - value) < 0.05 or now - since > SPEED_SETTLE_S or (speed <= 0 and now - since > 8):
+                del self.targets["speed"]
+        if "incline" in self.targets:
+            value, since = self.targets["incline"]
+            if (incline is not None and abs(incline - value) < 0.25) or now - since > INCLINE_SETTLE_S:
+                del self.targets["incline"]
 
     # ---------- tracker sink ----------
 
@@ -94,6 +118,7 @@ class Daemon:
         if self._detail:
             self._detail.close(keep)
             self._detail = None
+        self.targets.clear()
         self._save_memory()
         if not keep:
             log(f"session dropped ({reason}): only {record['distance_m']} m")
@@ -184,8 +209,11 @@ class Daemon:
                     latest.clear()
                     latest.update(sample)
                     speed = sample.get("speed") or 0.0
-                    if speed > 0:
+                    if speed <= 0:
+                        self._stopping = False
+                    elif not self._stopping:                   # a belt that is slowing down is not a setting
                         self.last_settings = {"speed": speed, "incline": sample.get("incline") or 0.0}
+                    self._settle_targets(speed, sample.get("incline"))
                     self.tracker.feed(time.time(), sample)
                     self.live = {"connected": True, "state": "connected", "moving": speed > 0, "speed": speed,
                                  "incline": sample.get("incline"), "heart_rate": sample.get("heart_rate")}
@@ -199,6 +227,15 @@ class Daemon:
                 self.tracker.machine_event(event["event"])
                 if event["event"] == "control_lost":
                     self._control_granted = False
+                elif event["event"] in ("stopped", "paused", "stopped_or_paused", "safety_stop", "reset"):
+                    self.targets.clear()
+                    self._stopping = True
+                elif event["event"] == "started":
+                    self._stopping = False
+                elif event["event"] == "target_speed_changed" and "value" in event:
+                    self.targets["speed"] = (event["value"], time.time())      # changed on the machine itself
+                elif event["event"] == "target_incline_changed" and "value" in event:
+                    self.targets["incline"] = (event["value"], time.time())
 
             def on_response(_, payload):
                 response = ftms.parse_control_response(bytes(payload))
@@ -248,19 +285,41 @@ class Daemon:
             self.live = {"connected": True, "state": "connected"}
             self.write_status()
 
+            async def set_speed(value: float) -> bool:
+                value = capsmod.clamp(value, self.caps["speed"])
+                self.targets["speed"] = (value, time.time())
+                return await command(ftms.cmd_set_speed(value))
+
+            async def set_incline(value: float) -> bool:
+                value = capsmod.clamp(value, self.caps["incline"])
+                self.targets["incline"] = (value, time.time())
+                return await command(ftms.cmd_set_incline(value))
+
             async def start_belt():
+                requests = self._speed_requests
+                remembered = dict(self.last_settings)        # before the ramp-up overwrites it
                 if not await command(ftms.cmd_start()) or not self.cfg.restore_after_start:
                     return
-                for _ in range(20):                            # wait for the belt to actually move
-                    await asyncio.sleep(0.5)
+                for _ in range(150):                          # the machine counts down before the belt moves
+                    await asyncio.sleep(0.1)
                     if (latest.get("speed") or 0) > 0:
                         break
-                await asyncio.sleep(1)
-                remembered = dict(self.last_settings)
-                if self.caps["speed"] and remembered["speed"] > self.caps["speed"]["min"]:
-                    await command(ftms.cmd_set_speed(capsmod.clamp(remembered["speed"], self.caps["speed"])))
+                else:
+                    return
+                await asyncio.sleep(0.2)
+                if self._speed_requests != requests:          # the user already chose a speed themselves
+                    return
+                wants_speed = bool(self.caps["speed"]) and remembered["speed"] > self.caps["speed"]["min"]
+                if wants_speed:
+                    await set_speed(remembered["speed"])
                 if self.caps["incline"] and remembered["incline"] > self.caps["incline"]["min"]:
-                    await command(ftms.cmd_set_incline(capsmod.clamp(remembered["incline"], self.caps["incline"])))
+                    await set_incline(remembered["incline"])
+                if not wants_speed:
+                    return
+                await asyncio.sleep(2.5)                      # some machines ignore a speed sent this early
+                still_slow = 0 < (latest.get("speed") or 0) <= self.caps["speed"]["min"] + 0.05
+                if still_slow and self._speed_requests == requests:
+                    await set_speed(remembered["speed"])
 
             async def handle(words: list[str]):
                 verb = words[0]
@@ -270,29 +329,46 @@ class Daemon:
                 elif verb == "start":
                     asyncio.create_task(start_belt())
                 elif verb == "stop":
+                    self._stopping = speed > 0
                     await command(ftms.cmd_stop())
                 elif verb == "pause":
+                    self._stopping = speed > 0
                     await command(ftms.cmd_pause())
                 elif verb == "toggle":
                     if speed > 0:
+                        self._stopping = True
                         await command(ftms.cmd_stop())
                     else:
                         asyncio.create_task(start_belt())
                 elif verb == "speed" and len(words) > 1 and self.caps["speed"]:
+                    standing = speed <= 0
+                    presetting = standing and self.cfg.restore_after_start
+                    # the value a step is taken from: one still on its way, else the current one
+                    base = self.targets["speed"][0] if "speed" in self.targets else speed
+                    if presetting:
+                        base = self.last_settings["speed"] or self.caps["speed"]["min"]
                     if words[1] in ("+", "-"):
-                        if speed <= 0:
+                        if standing and not presetting:
                             return
-                        target = speed + (self.cfg.speed_step if words[1] == "+" else -self.cfg.speed_step)
+                        target = base + (self.cfg.speed_step if words[1] == "+" else -self.cfg.speed_step)
                     else:
                         target = float(words[1].replace(",", "."))
-                    await command(ftms.cmd_set_speed(capsmod.clamp(target, self.caps["speed"])))
+                    self._speed_requests += 1
+                    if presetting:
+                        # Belt is still: remember it as the speed Start will return to.
+                        self.last_settings["speed"] = capsmod.clamp(target, self.caps["speed"])
+                        self._save_memory()
+                        self.write_status()
+                    else:
+                        await set_speed(target)
                 elif verb == "incline" and len(words) > 1 and self.caps["incline"]:
                     limits = self.caps["incline"]
                     if words[1] in ("+", "-"):
-                        target = (latest.get("incline") or 0.0) + (limits["step"] if words[1] == "+" else -limits["step"])
+                        base = self.targets["incline"][0] if "incline" in self.targets else (latest.get("incline") or 0.0)
+                        target = base + (limits["step"] if words[1] == "+" else -limits["step"])
                     else:
                         target = float(words[1].replace(",", "."))
-                    await command(ftms.cmd_set_incline(capsmod.clamp(target, limits)))
+                    await set_incline(target)
 
             commands = config.commands_path()
             commands.write_text("")                           # never replay clicks made while offline

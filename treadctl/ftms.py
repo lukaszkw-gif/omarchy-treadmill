@@ -253,8 +253,12 @@ def parse_machine_status(data: bytes) -> dict:
         event = "started"
     elif op == 0x05:
         event = "target_speed_changed"
+        if len(data) >= 3:
+            return {"event": event, "raw": data.hex(), "value": int.from_bytes(data[1:3], "little") / 100}
     elif op == 0x06:
         event = "target_incline_changed"
+        if len(data) >= 3:
+            return {"event": event, "raw": data.hex(), "value": int.from_bytes(data[1:3], "little", signed=True) / 10}
     elif op == 0xFF:
         event = "control_lost"
     return {"event": event, "raw": data.hex()}
