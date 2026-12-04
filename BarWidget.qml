@@ -99,16 +99,53 @@ Panel {
     return out
   }
 
+  // What the bar shows is the user's choice (widget settings): any of speed,
+  // incline, distance, time and steps. With all of them off only the walker stays.
+  // a setting typed on the command line can arrive as the text "false"
+  function isOn(value) { return !(value === false || value === "false" || value === 0 || value === "0") }
+  readonly property bool showSpeed: isOn(setting("showSpeed", true))
+  readonly property bool showIncline: isOn(setting("showIncline", true))
+  readonly property bool showDistance: isOn(setting("showDistance", true))
+  readonly property bool showTime: isOn(setting("showTime", true))
+  readonly property bool showSteps: isOn(setting("showSteps", true))
+
+  // Omarchy keeps a widget's settings in its bar layout entry but offers no
+  // form for them, so the panel has its own tick boxes and saves through
+  // `omarchy bar set`. The values come back through `settings` at once.
+  Process { id: settingsWriter }
+  property var settingsQueue: []
+  property bool choosing: false         // the tick boxes are open
+  onOpenedChanged: if (!opened) choosing = false
+  Connections {
+    target: settingsWriter
+    function onExited() { root.writeNextSetting() }
+  }
+  function writeNextSetting() {
+    if (settingsWriter.running || settingsQueue.length === 0) return
+    var next = settingsQueue[0]
+    settingsQueue = settingsQueue.slice(1)
+    settingsWriter.command = ["omarchy", "bar", "set", root.moduleName, next.key, next.on ? "true" : "false", "--json"]
+    settingsWriter.running = true
+  }
+  function setBarItem(key, on) {
+    settingsQueue = settingsQueue.concat([{ key: key, on: on }])
+    writeNextSetting()
+  }
+
   property string label: {
     if (!st) return ""
-    var steps = today.steps > 0 ? "  " + root.t("label.stepsShort").arg(count(today.steps)) : ""
-    if (session)
-      return (moving ? "" : "󰏤 ") + num(speed, 1) + " km/h"
-        + (hasIncline && incline > 0 ? "  ⟋" + incline.toFixed(0) + "%" : "")
-        + "  " + km(today.distance_m) + "  " + clock(today.elapsed_s) + steps
-    if (today.distance_m > 0)
-      return km(today.distance_m) + (today.elapsed_s > 0 ? "  " + duration(today.elapsed_s) : "") + steps
-    return ""
+    var parts = []
+    if (session) {
+      if (showSpeed) parts.push(num(speed, 1) + " km/h")
+      if (showIncline && hasIncline && incline > 0) parts.push("⟋" + incline.toFixed(0) + "%")
+    } else if (!(today.distance_m > 0)) {
+      return ""
+    }
+    if (showDistance) parts.push(km(today.distance_m))
+    if (showTime && (session || today.elapsed_s > 0)) parts.push(session ? clock(today.elapsed_s) : duration(today.elapsed_s))
+    if (showSteps && today.steps > 0) parts.push(root.t("label.stepsShort").arg(count(today.steps)))
+    if (parts.length === 0) return ""
+    return (session && !moving ? "󰏤 " : "") + parts.join("  ")
   }
 
   implicitWidth: figure.width + figure.anchors.leftMargin + (label !== "" ? button.implicitWidth : figure.anchors.leftMargin)
@@ -425,29 +462,73 @@ Panel {
           spacing: Style.space(14)
 
           // ---------- header ----------
-          Row {
-            spacing: Style.space(14)
-            Plain { text: "󰖃"; font.pixelSize: Style.font.display; anchors.verticalCenter: parent.verticalCenter }
-            Column {
+          Item {
+            width: parent.width
+            implicitHeight: Math.max(heading.implicitHeight, cog.implicitHeight)
+            Row {
+              id: heading
+              spacing: Style.space(14)
+              Plain { text: "󰖃"; font.pixelSize: Style.font.display; anchors.verticalCenter: parent.verticalCenter }
+              Column {
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(2)
+                Plain { text: root.t("title"); font.pixelSize: Style.font.title; font.bold: true }
+                Plain {
+                  text: !root.fresh ? root.t("state.serviceDown")
+                        : root.st.state === "setup-needed" ? root.t("state.setupNeeded")
+                        : !root.connected ? root.t("state.disconnected")
+                        : root.phaseText !== "" ? root.phaseText
+                        : root.moving ? (root.hasIncline
+                            ? root.t("state.walkingIncline").arg(root.num(root.speed, 1)).arg(root.incline.toFixed(0))
+                            : root.t("state.walking").arg(root.num(root.speed, 1)))
+                        : root.session ? root.t("state.paused") : root.t("state.ready")
+                  color: root.dim; font.pixelSize: Style.font.caption; font.bold: true; font.letterSpacing: 1.2
+                }
+              }
+            }
+            Action {
+              id: cog
+              anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.space(2)
-              Plain { text: root.t("title"); font.pixelSize: Style.font.title; font.bold: true }
-              Plain {
-                text: !root.fresh ? root.t("state.serviceDown")
-                      : root.st.state === "setup-needed" ? root.t("state.setupNeeded")
-                      : !root.connected ? root.t("state.disconnected")
-                      : root.phaseText !== "" ? root.phaseText
-                      : root.moving ? (root.hasIncline
-                          ? root.t("state.walkingIncline").arg(root.num(root.speed, 1)).arg(root.incline.toFixed(0))
-                          : root.t("state.walking").arg(root.num(root.speed, 1)))
-                      : root.session ? root.t("state.paused") : root.t("state.ready")
-                color: root.dim; font.pixelSize: Style.font.caption; font.bold: true; font.letterSpacing: 1.2
+              iconText: "󰒓"
+              selected: root.choosing
+              onClicked: root.choosing = !root.choosing
+            }
+          }
+
+          // ---------- what the bar shows (behind the cog) ----------
+          Column {
+            visible: root.choosing
+            width: parent.width
+            spacing: Style.space(8)
+            PanelSectionHeader { text: root.t("section.bar"); foreground: root.fg }
+            Flow {
+              width: parent.width
+              spacing: Style.space(8)
+              Repeater {
+                model: [
+                  { key: "showSpeed", label: root.t("bar.speed"), on: root.showSpeed },
+                  { key: "showIncline", label: root.t("bar.incline"), on: root.showIncline },
+                  { key: "showDistance", label: root.t("bar.distance"), on: root.showDistance },
+                  { key: "showTime", label: root.t("bar.time"), on: root.showTime },
+                  { key: "showSteps", label: root.t("bar.steps"), on: root.showSteps }
+                ]
+                Action {
+                  required property var modelData
+                  iconText: modelData.on ? "󰄲" : "󰄱"
+                  text: modelData.label
+                  selected: modelData.on
+                  onClicked: root.setBarItem(modelData.key, !modelData.on)
+                }
               }
             }
           }
 
-          // ---------- the walk in progress ----------
-          PanelSeparator { foreground: root.fg; visible: root.session !== null }
+          // ---------- this walk, and right under it today so far ----------
+          // The treadmill restarts its counters after a pause, so the walk on
+          // top can drop to zero; the day's running total stays next to it.
+          PanelSeparator { foreground: root.fg }
+          Heading { visible: root.session !== null; title: root.t("section.session") }
           Grid {
             id: live
             visible: root.session !== null
@@ -459,6 +540,18 @@ Panel {
             Tile { width: live.cell; value: root.session ? root.clock(root.session.elapsed_s) : ""; caption: root.t("tile.time") }
             Tile { width: live.cell; value: root.session ? root.count(root.session.steps) : ""; caption: root.t("tile.steps"); visible: root.caps !== null && root.caps.steps === true }
             Tile { width: live.cell; value: root.session ? root.count(root.session.kcal) : ""; caption: root.t("tile.kcal") }
+          }
+          Heading { title: root.t("section.today"); aside: root.t("today.sessions").arg(root.today.sessions || 0) }
+          Grid {
+            id: day
+            width: parent.width
+            columns: 4
+            columnSpacing: Style.space(10)
+            readonly property real cell: (width - 3 * columnSpacing) / 4
+            Tile { width: day.cell; value: root.km(root.today.distance_m); caption: root.t("tile.distance") }
+            Tile { width: day.cell; value: root.clock(root.today.elapsed_s); caption: root.t("tile.time") }
+            Tile { width: day.cell; value: root.count(root.today.steps); caption: root.t("tile.steps"); visible: root.today.steps > 0 || (root.caps !== null && root.caps.steps === true) }
+            Tile { width: day.cell; value: root.count(root.today.kcal); caption: root.t("tile.kcal") }
           }
 
           // ---------- start / pause / stop ----------
@@ -592,21 +685,6 @@ Panel {
                 }
               }
             }
-          }
-
-          // ---------- today ----------
-          PanelSeparator { foreground: root.fg }
-          Heading { title: root.t("section.today"); aside: root.t("today.sessions").arg(root.today.sessions || 0) }
-          Grid {
-            id: day
-            width: parent.width
-            columns: 4
-            columnSpacing: Style.space(10)
-            readonly property real cell: (width - 3 * columnSpacing) / 4
-            Tile { width: day.cell; value: root.km(root.today.distance_m); caption: root.t("tile.distance") }
-            Tile { width: day.cell; value: root.duration(root.today.elapsed_s); caption: root.t("tile.time") }
-            Tile { width: day.cell; value: root.count(root.today.steps); caption: root.t("tile.steps"); visible: root.today.steps > 0 || (root.caps !== null && root.caps.steps === true) }
-            Tile { width: day.cell; value: root.count(root.today.kcal); caption: root.t("tile.kcal") }
           }
 
           // ---------- week ----------

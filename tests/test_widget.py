@@ -45,6 +45,15 @@ class WidgetSource(unittest.TestCase):
                 continue                       # built at run time, e.g. "day." + index
             self.assertIn(key, english, f"string '{key}' is used but not in i18n/en.json")
 
+    def test_settings_in_the_manifest_match_what_the_widget_reads(self):
+        manifest = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))["barWidget"]
+        declared = {field["key"] for field in manifest["schema"]}
+        read = set(re.findall(r'\bsetting\("(\w+)"', WIDGET))
+        self.assertEqual(declared, read)
+        self.assertEqual(set(manifest["defaults"]), declared)
+        for field in manifest["schema"]:
+            self.assertEqual(field["defaultValue"], manifest["defaults"][field["key"]])
+
     def test_translations_have_no_stray_keys(self):
         english = set(json.loads((ROOT / "i18n" / "en.json").read_text(encoding="utf-8")))
         for path in sorted((ROOT / "i18n").glob("*.json")):

@@ -5,13 +5,61 @@
   "version": "0.1.0",
   "author": "lukaszkw-gif",
   "description": "Control and log a Bluetooth FTMS treadmill from the bar: speed, incline, daily distance, time and steps.",
-  "kinds": ["bar-widget"],
-  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
   "barWidget": {
     "displayName": "Treadmill",
     "description": "Bluetooth treadmill: speed, incline, daily distance, time and steps",
     "category": "Info",
     "defaultSection": "centerEnd",
-    "allowMultiple": false
+    "allowMultiple": false,
+    "defaults": {
+      "showSpeed": true,
+      "showIncline": true,
+      "showDistance": true,
+      "showTime": true,
+      "showSteps": true
+    },
+    "schema": [
+      {
+        "key": "showSpeed",
+        "type": "boolean",
+        "label": "Show speed on the bar",
+        "description": "Current speed, while the belt moves.",
+        "defaultValue": true
+      },
+      {
+        "key": "showIncline",
+        "type": "boolean",
+        "label": "Show incline on the bar",
+        "description": "Current incline, while the belt moves and is raised.",
+        "defaultValue": true
+      },
+      {
+        "key": "showDistance",
+        "type": "boolean",
+        "label": "Show distance on the bar",
+        "description": "Kilometres walked today.",
+        "defaultValue": true
+      },
+      {
+        "key": "showTime",
+        "type": "boolean",
+        "label": "Show time on the bar",
+        "description": "Time walked today.",
+        "defaultValue": true
+      },
+      {
+        "key": "showSteps",
+        "type": "boolean",
+        "label": "Show steps on the bar",
+        "description": "Steps taken today.",
+        "defaultValue": true
+      }
+    ]
   }
 }

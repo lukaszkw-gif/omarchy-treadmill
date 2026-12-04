@@ -202,6 +202,20 @@ while the belt stands are applied, and only to the next start.
 In the panel, the − and + buttons move speed by the treadmill's finest step,
 usually 0.1 km/h. The scroll wheel on the bar uses the larger `speed_step`.
 
+### What the bar shows
+
+By default the bar shows speed and incline while you walk, then today's
+distance, time and steps. Click the cog at the top of the panel and untick
+the ones you do not want. The same from the command line:
+
+```bash
+omarchy bar set lukaszkw.treadmill showSpeed false --json
+```
+
+The keys are `showSpeed`, `showIncline`, `showDistance`, `showTime` and
+`showSteps`. Leave one on for a quiet bar, such as steps only. With all five
+off only the walker remains. The panel always shows everything.
+
 The widget follows the Omarchy language. It ships in English and Polish;
 other languages fall back to English until someone adds a catalog in `i18n/`.
 
