@@ -1,0 +1,7 @@
+{
+  "bluetooth_name": "URTM024",
+  "profile": "urevo-urtm024",
+  "sessions": [
+    {"distance_m": 760, "duration_s": 692, "steps": 1049, "kcal": 71, "max_kmh": 4.0, "incline": 6.0}
+  ]
+}

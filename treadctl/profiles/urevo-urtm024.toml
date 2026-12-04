@@ -1,0 +1,17 @@
+# UREVO URTM024 walking pad with incline.
+# Tested on real hardware (firmware V90.08.15) by the project author.
+
+name = "UREVO URTM024"
+notes = "Speed, incline and their ranges follow FTMS. The step counter is a vendor extra."
+
+[match]
+# Bluetooth name the treadmill advertises. Shell-style wildcards, case-insensitive.
+names = ["URTM024*"]
+
+[steps]
+# Session step count, appended after the standard Treadmill Data fields:
+# three bytes, little-endian, counting up from zero each session. The machine
+# also sets flag bit 13, which the FTMS specification leaves reserved.
+offset = 0
+length = 3
+byteorder = "little"

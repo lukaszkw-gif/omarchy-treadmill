@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "lukaszkw.treadmill",
+  "name": "Treadmill",
+  "version": "0.1.0",
+  "author": "lukaszkw-gif",
+  "description": "Control and log a Bluetooth FTMS treadmill from the bar: speed, incline, daily distance, time and steps.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Treadmill",
+    "description": "Bluetooth treadmill: speed, incline, daily distance, time and steps",
+    "category": "Info",
+    "defaultSection": "centerEnd",
+    "allowMultiple": false
+  }
+}
